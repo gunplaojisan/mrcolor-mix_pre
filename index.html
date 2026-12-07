@@ -831,6 +831,7 @@
 
     // =========================================================================
     // 3. 近似カラープレビュー計算 (CMY + W/B/CL -> RGBA)
+    //    灰色（低濃度顔料＋W/B主体）の自然な無彩色再現と、高彩度色の濃厚発色を両立
     // =========================================================================
     function computePreviewColor(recipe) {
       if (recipe.m === null || recipe.w === null) {
@@ -843,38 +844,113 @@
       const w = (Number(recipe.w) || 0) / 100;
       const b = (Number(recipe.b) || 0) / 100;
 
-      // 顔料（不透明成分）の割合
+      // 不透明成分（顔料）の合計
       const opaqueSum = m + c + y + w + b;
       if (opaqueSum <= 0.001) {
-        return 'rgba(255,255,255,0.05)';
+        // クリアー100%など透明媒体のみ
+        return 'rgba(255,255,255,0.06)';
       }
 
-      // 不透明成分内での正規化比率
-      const nm = m / opaqueSum;
-      const nc = c / opaqueSum;
-      const ny = y / opaqueSum;
-      const nw = w / opaqueSum;
-      const nb = b / opaqueSum;
+      // クリアー(CL)を除いた顔料成分内での実効比率
+      const pm = m / opaqueSum;
+      const pc = c / opaqueSum;
+      const py = y / opaqueSum;
+      const pw = w / opaqueSum;
+      const pb = b / opaqueSum;
 
-      // 減法混色モデル近似 (模型用顔料の視覚特性に補正)
-      // 白ベースにCMYで減算し、黒で明度を落とす
-      let r = 1.0 - (nc * 0.88 + ny * 0.04 + nm * 0.12);
-      let g = 1.0 - (nm * 0.86 + nc * 0.16 + ny * 0.10);
-      let bl = 1.0 - (ny * 0.90 + nm * 0.25 + nc * 0.05);
+      const cmySum = pm + pc + py;
+      const wbSum = pw + pb;
 
-      // 白による明度ブーストと黒による暗化
-      const pigmentWeight = nm + nc + ny;
-      const baseWeight = nw + nb;
-      if (pigmentWeight + baseWeight > 0) {
-        const whiteLift = nw * 0.96;
-        const blackDrop = 1.0 - (nb * 0.92);
-        r = Math.min(1, Math.max(0, (r * (1 - nw * 0.45) + whiteLift * 0.45) * blackDrop));
-        g = Math.min(1, Math.max(0, (g * (1 - nw * 0.45) + whiteLift * 0.45) * blackDrop));
-        bl = Math.min(1, Math.max(0, (bl * (1 - nw * 0.45) + whiteLift * 0.45) * blackDrop));
+      // 1. 無彩色ベース明度（W と B の比率から物理的なグレースケール明度を算出）
+      //    知覚明度（sRGBガンマ）に合わせて自然な明暗階調にする
+      const grayRatio = wbSum > 0.0001 ? (pw / wbSum) : 0.5;
+      const baseGray = Math.pow(grayRatio, 0.72) * 0.96 + 0.03;
+
+      // 顔料がほぼゼロ（完全な白・黒・無彩色グレー）の場合
+      if (cmySum <= 0.002) {
+        const gVal = Math.round(baseGray * 255);
+        return `rgba(${gVal}, ${gVal}, ${gVal}, 1.00)`;
       }
 
-      // クリアー(CL)が多い場合は透過表現(alpha)を適用
-      const alpha = cl > 0.35 ? Math.max(0.28, 1 - cl * 0.72) : 1.0;
+      // 2. 色相・純色成分（CMY比率から鮮烈な純色ベースを作る）
+      const maxPigment = Math.max(pm, pc, py);
+      const rm = pm / maxPigment;
+      const rc = pc / maxPigment;
+      const ry = py / maxPigment;
+
+      let hueR = 1.0 - Math.min(1.0, rc * 0.96 + rm * 0.05);
+      let hueG = 1.0 - Math.min(1.0, rm * 0.94 + rc * 0.14 + ry * 0.05);
+      let hueB = 1.0 - Math.min(1.0, ry * 0.96 + rm * 0.18 + rc * 0.04);
+
+      // 高濃度領域での色相の深み補正
+      const depthBoost = Math.min(1.0, cmySum * 1.35);
+      hueR = Math.pow(Math.max(0, hueR), 1.0 + depthBoost * 0.18);
+      hueG = Math.pow(Math.max(0, hueG), 1.0 + depthBoost * 0.18);
+      hueB = Math.pow(Math.max(0, hueB), 1.0 + depthBoost * 0.18);
+
+      // 3. 色ノ源の合計割合(cmySum)に応じた非線形着色力（S字カーブ）
+      //    ・cmySum が 0.01〜0.15（軍用グレー・明灰・暗灰系）では着色力を抑え、
+      //      無彩色グレー(baseGray)にわずかな青み・暖かみ・緑みのニュアンスを乗せる程度に留める。
+      //    ・cmySum が 0.25〜1.00（原色・高彩度・ミリタリー濃色系）では一気に着色力を立ち上げ、
+      //      C3レッド等の原色をクッキリ濃く発色させる。
+      const nonlinearTint = Math.pow(cmySum, 1.55) * 4.8;
+      // 黒(B)が多い暗色グレー（ジャーマングレー等）では微量のシアンによる青み過多をさらに抑制
+      const blackDampen = 1.0 - Math.min(0.45, pb * 0.55);
+      const effectiveTint = nonlinearTint * blackDampen;
+
+      const tintWeight = effectiveTint / (effectiveTint + wbSum * 1.15);
+
+      let r, g, bl;
+
+      if (cmySum < 0.22 && wbSum > 0.78) {
+        // 【グレー・ニュアンス色領域】
+        // 無彩色グレー明度(baseGray)をベースに、純色と無彩色の差分(ニュアンス)だけを穏やかに加算
+        const hueLuma = hueR * 0.299 + hueG * 0.587 + hueB * 0.114;
+        const chromaShift = Math.min(0.32, tintWeight * 0.85);
+        r = baseGray + (hueR - hueLuma) * chromaShift;
+        g = baseGray + (hueG - hueLuma) * chromaShift;
+        bl = baseGray + (hueB - hueLuma) * chromaShift;
+      } else {
+        // 【有彩色・パステル・ミリタリー濃色領域】
+        // 白(W)の希釈力と黒(B)の減光力を光学的に合成し、原色は濃くクッキリ発色させる
+        const cmyStrength = cmySum * 4.6;
+        const blackStrength = pb * 3.2;
+        const whiteStrength = pw;
+        const totalOptical = cmyStrength + blackStrength + whiteStrength;
+
+        const wRatio = totalOptical > 0 ? (whiteStrength / totalOptical) : 0;
+        const bRatio = totalOptical > 0 ? (blackStrength / totalOptical) : 0;
+        const cRatio = totalOptical > 0 ? (cmyStrength / totalOptical) : 0;
+
+        const effectiveWhite = Math.pow(wRatio, 1.15);
+        r = hueR * (1.0 - effectiveWhite) + 0.97 * effectiveWhite;
+        g = hueG * (1.0 - effectiveWhite) + 0.97 * effectiveWhite;
+        bl = hueB * (1.0 - effectiveWhite) + 0.97 * effectiveWhite;
+
+        const darkFactor = 1.0 - Math.min(0.95, bRatio * 0.92 + pb * 0.18);
+        r *= darkFactor;
+        g *= darkFactor;
+        bl *= darkFactor;
+
+        // 高彩度領域でのコントラスト強調（C3レッド・C158等を白っぽくせず濃厚に）
+        if (cRatio > 0.55 && pb < 0.15) {
+          const maxCh = Math.max(r, g, bl);
+          const minCh = Math.min(r, g, bl);
+          if (maxCh > minCh) {
+            const satBoost = (cRatio - 0.55) * 0.45;
+            r = r + (r - (maxCh + minCh) * 0.5) * satBoost;
+            g = g + (g - (maxCh + minCh) * 0.5) * satBoost;
+            bl = bl + (bl - (maxCh + minCh) * 0.5) * satBoost;
+          }
+        }
+      }
+
+      r = Math.min(1.0, Math.max(0.0, r));
+      g = Math.min(1.0, Math.max(0.0, g));
+      bl = Math.min(1.0, Math.max(0.0, bl));
+
+      // 4. クリアーカラー系（CLが70%以上を占める場合のみ半透明alphaを適用）
+      const alpha = cl >= 0.70 ? Math.max(0.32, 1.0 - (cl - 0.50) * 1.1) : 1.0;
 
       return `rgba(${Math.round(r * 255)}, ${Math.round(g * 255)}, ${Math.round(bl * 255)}, ${alpha.toFixed(2)})`;
     }
